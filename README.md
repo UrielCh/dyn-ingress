@@ -1,74 +1,124 @@
-# Dyn-ingress
+# dyn-ingress
 
-Dyn-ingress can solve two Kubernetes common issue:
+`dyn-ingress` is a lightweight Kubernetes controller (powered by [Bun](https://bun.sh)) that solves two common Kubernetes operational problems:
 
-- Add a label containing the node name on each pod.
-- Create and maintain an Ingress to access your pod directly.
+1. **Pod node labeling**: automatically patches each pod with a label containing its scheduled Kubernetes node name (`spec.nodeName`).
+2. **Dynamic per-node Ingress routing**: automatically creates per-node `Service` resources and updates an existing `Ingress` so you can address individual pods of a `DaemonSet`, `Deployment`, or `StatefulSet` directly by node name — plus exposes a built-in HTTP discovery endpoint listing all active routes and nodes.
 
-## labeling only feature
+Docker image (multi-arch `linux/amd64` & `linux/arm64`): **`urielch/dyn-ingress:latest`**
 
-If you only need to add node name label use this image and use the following env variables:
-- `LABEL.all = 1` force the container to tag all pods
-- `LABEL_NODE_NAME = nodename` change the default label name to store the node name (default is `nodename`)
-- `NAMESPACE = default` choose the namespace you will work with
+---
 
-Minimal configuration:
-```YAML
+## How It Works
+
+1. Watches `Pods` and `Ingresses` in all configured namespaces via the Kubernetes API.
+2. When a matching pod is scheduled and becomes `Ready`:
+   - Patches the pod with `<LABEL.nodename>=<nodeName>` (using JSON Patch).
+   - Creates a `Service` (`<name>-service-<nodeName>`) selecting both your configured workload selector and `<LABEL.nodename>=<nodeName>`.
+   - Adds a `Prefix` rule to the managed `Ingress` mapping `<prefix>` (with `NODENAME` replaced by the actual node name) to that per-node `Service`.
+3. When a pod is deleted or becomes unready, removes its route from the `Ingress` and deletes its per-node `Service`.
+4. Optionally creates its own discovery `Service` (`dynx-<value>-service` via `SELF_SELECTOR`) and registers `Exact` routes on the `Ingress` so clients can query the live list of available nodes over HTTP.
+
+---
+
+## Configuration (Environment Variables)
+
+All configuration is passed via environment variables. See [config.sample.txt](config.sample.txt) for a complete example.
+
+### Global Options
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NAMESPACE` | _(none)_ | Namespace to watch. Required in labeling-only mode; namespaces referenced by `INGRESS.*` variables are watched automatically. |
+| `LABEL.all` | _(unset)_ | Set to any non-empty value (e.g. `"1"`) to label **all** pods in watched namespaces, not only pods matching an Ingress route set. |
+| `LABEL.nodename` (or `LABEL_NODE_NAME`) | `nodename` | Label key written to pods with their `spec.nodeName`. |
+| `HTTP_PORT` | `8080` | Port for the built-in HTTP discovery server. |
+| `SELF_SELECTOR` | _(none)_ | Pod selector for `dyn-ingress` itself (e.g. `app=dyn-ingress`). When set, creates a `dynx-<value>-service` `Service` and adds `Exact` discovery routes to managed Ingresses. |
+
+### Ingress Route Options
+
+Configure one or more route sets per Ingress using indexed keys (`1`, `2`, `3`, ...):
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `INGRESS.<namespace>.<ingressName>.host` | No | Virtual host to match in `spec.rules[].host` (defaults to `""`). |
+| `INGRESS.<namespace>.<ingressName>.<id>.name` | Yes | Workload name prefix matched against `pod.metadata.generateName` (`<name>-`). |
+| `INGRESS.<namespace>.<ingressName>.<id>.selector` | Yes | Pod selector in `key=value` format (e.g. `app=my-deployment`). |
+| `INGRESS.<namespace>.<ingressName>.<id>.prefix` | Yes | Path prefix starting with `/`, using `NODENAME` as placeholder (e.g. `/stuff/NODENAME`). |
+| `INGRESS.<namespace>.<ingressName>.<id>.port` | Yes | Service port (`1`–`65535`). |
+| `INGRESS.<namespace>.<ingressName>.<id>.targetPort` | No | Container target port (`1`–`65535`). Defaults to `port`. |
+
+---
+
+## HTTP Discovery Server
+
+`dyn-ingress` serves a lightweight HTTP endpoint on `HTTP_PORT` (default `8080`):
+
+- `GET /` — returns all configured base prefixes (e.g. `["/remote/", "/pilot/"]`).
+- `GET <prefixBase>` (with or without trailing `/`, e.g. `/remote` or `/remote/`) — returns the list of active node names with ready pods for that route set.
+
+Content negotiation via the `Accept` header:
+- **API / curl** (default): returns `application/json`.
+- **Browser** (`Accept: text/html...`): returns an HTML page with clickable links to each route or node.
+
+When `SELF_SELECTOR` is configured, `dyn-ingress` automatically adds `Exact` routes for `<prefixBase>` and `<prefixBase>` without trailing slash on the managed Ingress, pointing to `dynx-<value>-service`.
+
+---
+
+## Usage Examples
+
+### 1. Pod Node-Labeling Only
+
+Use this minimal configuration if you only want to tag every pod in a namespace with its node name:
+
+```yaml
 apiVersion: v1
 kind: Pod
 metadata:
   name: dyn-ingress
+  namespace: default
 spec:
+  serviceAccountName: dyn-ingress-account
   containers:
-  - name: dyn-ingress
-    image: urielch/dyn-ingress:latest
-    env:
-    - name: LABEL.all
-      value: "1"
-    - name: NAMESPACE
-      value: "default"
+    - name: dyn-ingress
+      image: urielch/dyn-ingress:latest
+      env:
+        - name: LABEL.all
+          value: "1"
+        - name: LABEL.nodename
+          value: "nodename"
+        - name: NAMESPACE
+          value: "default"
 ```
 
-## Enable Ingress
+### 2. Dynamic Ingress Routing (K3s / Traefik Sample)
 
-This image had been created to get direct access to all your pods via an Ingress. This is meant to be used with a DemonSet / Deployment or StateFulset.
+This setup routes `http://<cluster>/stuff/<nodename>/<path>` directly to `http://<podIP>:8080/<path>`:
 
-To activate this feature, you must define this environment variables:
-
-- `INGRESS.{NAMESPACE}.{IngresName}.host` the virtualhost to use, (MUST exist in the piloted Ingress)
-- `INGRESS.{NAMESPACE}.{IngresName}.1.name` name of the DemonSet / Deployment or StateFulset you want to access
-- `INGRESS.{NAMESPACE}.{IngresName}.1.selector` selector to match your pods like `app=MyApp`
-- `INGRESS.{NAMESPACE}.{IngresName}.1.prefix` Prefix for the new Ingress routes example: `/no-lb-service/NODENAME`, NODENAME will be replace by the actial nodename
-- `INGRESS.{NAMESPACE}.{IngresName}.1.port` Service pod port
-- `INGRESS.{NAMESPACE}.{IngresName}.1.targetPort` Service pod targetPort
-- `HTTP_PORT` Dyn-ingress pod will listen to this port for his ingress index
-
-To fin the current available routes, dyn-ingress will create two extra entry point route per configuration, the vrevious configuration will add `/no-lb-service/` and `/no-lb-service` that will return a json list of available nodes.
-
-### Ingress K3d sample configuration
-
-```YAML
+```yaml
 apiVersion: v1
 kind: Pod
 metadata:
   name: dyn-ingress
+  namespace: default
 spec:
+  serviceAccountName: dyn-ingress-account
   containers:
-  - name: dyn-ingress
-    image: urielch/dyn-ingress:latest
-    env:
-    - name: HTTP_PORT
-      value: "8080"
-    - name: INGRESS.default.my-ingress.host
-      value: ""
-    - name: INGRESS.default.my-ingress.1.name
-      value: "my-deployment"
-    - name: INGRESS.default.my-ingress.1.selector
-      value: "app=my-deployment"
-    - name: INGRESS.default.my-ingress.1.prefix
-      value: "/stuff/NODENAME"
-    - name: INGRESS.default.my-ingress.1.port
-      value: "8080"
+    - name: dyn-ingress
+      image: urielch/dyn-ingress:latest
+      env:
+        - name: HTTP_PORT
+          value: "8080"
+        - name: INGRESS.default.my-ingress.host
+          value: ""
+        - name: INGRESS.default.my-ingress.1.name
+          value: "my-deployment"
+        - name: INGRESS.default.my-ingress.1.selector
+          value: "app=my-deployment"
+        - name: INGRESS.default.my-ingress.1.prefix
+          value: "/stuff/NODENAME"
+        - name: INGRESS.default.my-ingress.1.port
+          value: "8080"
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -76,9 +126,9 @@ metadata:
   name: my-ingress
   namespace: default
   annotations:
-    kubernetes.io/ingress.class: traefik
     traefik.ingress.kubernetes.io/router.middlewares: default-strip-prefix@kubernetescrd
 spec:
+  ingressClassName: traefik
   rules:
     - http:
         paths:
@@ -90,34 +140,31 @@ spec:
                 port:
                   number: 80
 ```
-This configuration will add extra route: `http://<cluser>/stuff/nodename/url` to be redirect to `http://<podIP>:80/url`
 
+### 3. Full Deployment with RBAC and Traefik Middleware
 
-### Full sample with RBAC
-
-```YAML
-# Middleware to drop prefix
-apiVersion: traefik.containo.us/v1alpha1
+```yaml
+# Middleware to strip the first two path segments (e.g. /stuff/<nodename>/foo -> /foo)
+apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
   name: strip-prefix
-  annotations:
-    kubernetes.io/ingress.class: traefik
+  namespace: default
 spec:
   replacePathRegex:
-    regex: ^/(?:[^/]+)/?(.*)
+    regex: ^/[^/]+/[^/]+/?(.*)
     replacement: /$1
 ---
-# The dynamique ingress with an exact path /list to get all nodes
+# Managed Ingress with a static /list endpoint pointing to dyn-ingress
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: remote-droid-ingress
+  name: my-ingress
   namespace: default
   annotations:
-    kubernetes.io/ingress.class: traefik
     traefik.ingress.kubernetes.io/router.middlewares: default-strip-prefix@kubernetescrd
 spec:
+  ingressClassName: traefik
   rules:
     - http:
         paths:
@@ -129,45 +176,49 @@ spec:
                 port:
                   number: 8080
 ---
-# Create a service account for dyn-ingress
+# ServiceAccount & RBAC permissions
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: dyn-ingress-account
+  namespace: default
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  namespace: default
   name: dyn-ingress-account
+  namespace: default
 rules:
-- apiGroups: [""] # "" indicates the core API group
-  resources: ["pods"]
-  verbs: ["get", "watch", "list", "patch"]
-- apiGroups: [""] # "" indicates the core API group
-  resources: ["services"]
-  verbs: ["get", "watch", "list", "create", "delete", "update"]
-- apiGroups: ["networking.k8s.io"] # "" indicates the core API group
-  resources: ["ingresses"]
-  verbs: ["get", "watch", "list", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "watch", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "watch", "list", "create", "delete", "update"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "watch", "list", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: dyn-ingress-account
+  namespace: default
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: dyn-ingress-account
 subjects:
-- kind: ServiceAccount
-  name: dyn-ingress-account
+  - kind: ServiceAccount
+    name: dyn-ingress-account
+    namespace: default
 ---
-# Dyn-ingress Deployement, dynamicaly manage ingresses and services
+# dyn-ingress Deployment
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: dyn-ingress
+  namespace: default
   labels:
     app: dyn-ingress
 spec:
@@ -181,16 +232,6 @@ spec:
         app: dyn-ingress
     spec:
       serviceAccountName: dyn-ingress-account
-      #tolerations:
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: node-role.kubernetes.io/master
-                    operator: In
-                    values:
-                      - "true"
       containers:
         - name: dyn-ingress
           image: urielch/dyn-ingress:latest
@@ -204,6 +245,8 @@ spec:
           env:
             - name: HTTP_PORT
               value: "8080"
+            - name: SELF_SELECTOR
+              value: "app=dyn-ingress"
             - name: INGRESS.default.my-ingress.host
               value: ""
             - name: INGRESS.default.my-ingress.1.name
@@ -214,13 +257,13 @@ spec:
               value: "/stuff/NODENAME"
             - name: INGRESS.default.my-ingress.1.port
               value: "8080"
-
 ---
-# Service to list nodename having valud pods
+# Service exposing the dyn-ingress discovery HTTP server
 apiVersion: v1
 kind: Service
 metadata:
   name: dyn-ingress-service
+  namespace: default
 spec:
   type: ClusterIP
   selector:
@@ -231,9 +274,44 @@ spec:
       targetPort: 8080
 ```
 
-### TODO:
+---
 
-- Publish a helm package.
-- Remove "@kubernetes/client-node" dependency or fork this shit.
-- Add metric service.
+## Development
 
+Requires [Bun](https://bun.sh) `>= 1.0`.
+
+```bash
+# Install dependencies
+bun install
+
+# Run locally (uses KUBECONFIG, ~/.kube/config, or in-cluster config)
+bun run dev
+
+# Typecheck
+bun run typecheck
+
+# Run tests
+bun test
+
+# Bundle for Bun
+bun run build
+```
+
+### Building & Publishing the Docker Image
+
+The `Dockerfile` uses multi-stage `oven/bun:1-alpine` builds and runs as the non-root `bun` user.
+
+```bash
+# Local build
+bun run docker:build
+
+# Multi-arch build and push to Docker Hub (linux/amd64, linux/arm64)
+bun run docker:buildx
+```
+
+---
+
+## Roadmap
+
+- Publish a Helm chart.
+- Add a Prometheus metrics endpoint.
