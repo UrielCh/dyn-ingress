@@ -1,25 +1,17 @@
-import { CoreV1Api, V1Pod, V1Service, HttpError } from "@kubernetes/client-node";
-import { IngressConfig } from "./IngressConfig";
+import { ApiException, type CoreV1Api, type V1Pod, type V1Service } from "@kubernetes/client-node";
+import type { IngressConfig } from "./IngressConfig";
+import { getK8sErrorStatusCode } from "./utils";
 
-interface PodData {
-  //  podName: string;
+type PodData = {
   nodeName: string;
-  // podIP: string;
-}
+};
+
+type PodName = string;
 
 function isPodValid(pod: V1Pod): boolean {
-  if (pod.status && pod.status.conditions) {
-    let conditions = pod.status.conditions;
-    conditions = conditions.filter((cond) => cond.type === "Ready");
-    if (conditions.length) {
-      if (conditions[0].status === "False") return false;
-      else return true;
-    }
-  }
-  return false;
+  const readyCondition = pod.status?.conditions?.find((cond) => cond.type === "Ready");
+  return readyCondition !== undefined && readyCondition.status !== "False";
 }
-
-type Podname = string;
 
 export class IngressRouteSetConf {
   public name = "";
@@ -31,33 +23,34 @@ export class IngressRouteSetConf {
   public targetPort = 0;
   public generateName = "-";
 
-  constructor(private parent: IngressConfig) { }
+  // Live map of pod name to node metadata
+  public readonly nodeList = new Map<PodName, PodData>();
 
-  get namepace(): string {
+  constructor(private readonly parent: IngressConfig) {}
+
+  public get namespace(): string {
     return this.parent.namespace;
   }
 
-  // live list
-  nodeList = new Map<Podname, PodData>();
-
   public getNodeNames(): string[] {
-    return [...this.nodeList.values()].map((e) => e.nodeName);
+    return [...this.nodeList.values()].map((entry) => entry.nodeName);
   }
 
-  public set(key: string, value = "") {
+  public set(key: string, value = ""): void {
     switch (key) {
       case "name":
         this.name = value;
-        this.generateName = value + "-";
+        this.generateName = `${value}-`;
         break;
-      case "selector":
-        {
-          const p = value.indexOf("=");
-          if (p === -1) throw Error(`invalid selector value "${value}", selector must contains an =`);
-          this.selectorKey = value.substring(0, p);
-          this.selectorValue = value.substring(p + 1);
+      case "selector": {
+        const idx = value.indexOf("=");
+        if (idx === -1) {
+          throw new Error(`invalid selector value "${value}", selector must contain an =`);
         }
+        this.selectorKey = value.substring(0, idx);
+        this.selectorValue = value.substring(idx + 1);
         break;
+      }
       case "prefix":
         this.prefix = value;
         this.prefixBase = this.prefix.replace("NODENAME", "");
@@ -71,45 +64,44 @@ export class IngressRouteSetConf {
     }
   }
 
-  private get namespace(): string {
-    return this.parent.namespace;
-  }
-
   private get coreV1Api(): CoreV1Api {
     return this.parent.parent.coreV1Api;
   }
 
   public visitPod(pod: V1Pod, removed?: boolean): IngressRouteSetConf | null {
     const { metadata, spec } = pod;
-    if (!metadata || !spec) return null;
-    if (!metadata.name) return null;
+    if (!metadata?.name || !spec) return null;
     if (metadata.generateName !== this.generateName) return null;
+
     if (removed) {
       this.nodeList.delete(metadata.name);
-      this.delPodService(pod);
-      //
+      void this.delPodService(pod);
+    } else if (isPodValid(pod)) {
+      this.nodeList.set(metadata.name, { nodeName: spec.nodeName || "---" });
+      void this.addPodService(pod);
     } else {
-      if (isPodValid(pod)) {
-        this.nodeList.set(metadata.name, { nodeName: spec.nodeName || "---" });
-        this.addPodService(pod);
-      } else {
-        // pod not ready yet
-        this.nodeList.delete(metadata.name);
-      }
+      // Pod not ready yet
+      this.nodeList.delete(metadata.name);
     }
+
     this.parent.change();
-    // TODO add code
     return this;
   }
 
-  private async delPodService(pod: V1Pod) {
-    const nodeName = pod.spec?.nodeName || "";
+  private async delPodService(pod: V1Pod): Promise<void> {
+    const nodeName = pod.spec?.nodeName ?? "";
     const name = `${this.generateName}service-${nodeName}`;
-    this.coreV1Api.deleteNamespacedService(name, this.namespace);
+    try {
+      await this.coreV1Api.deleteNamespacedService({ name, namespace: this.namespace });
+    } catch (error: unknown) {
+      if (getK8sErrorStatusCode(error) !== 404) {
+        console.log(`Delete Namespaced Service ${this.namespace}:${name} failed`, error);
+      }
+    }
   }
 
-  async addPodService(pod: V1Pod) {
-    const nodeName = pod.spec?.nodeName || "";
+  public async addPodService(pod: V1Pod): Promise<void> {
+    const nodeName = pod.spec?.nodeName ?? "";
     const serviceName = `${this.generateName}service-${nodeName}`;
     const body: V1Service = {
       apiVersion: "v1",
@@ -120,42 +112,40 @@ export class IngressRouteSetConf {
           [this.selectorKey]: this.selectorValue,
           [this.parent.parent.LABEL_NODE_NAME]: nodeName,
         },
-        ports: [{ protocol: "TCP", port: this.port, targetPort: this.port }],
+        ports: [{ protocol: "TCP", port: this.port, targetPort: this.targetPort }],
       },
     };
     try {
-      await this.coreV1Api.createNamespacedService(this.namepace, body, undefined, undefined, undefined, undefined);
-    } catch (e) {
-      if (e instanceof HttpError) {
-        const { statusCode } = e;
-        if (statusCode === 409) {
+      await this.coreV1Api.createNamespacedService({ namespace: this.namespace, body });
+    } catch (error: unknown) {
+      if (error instanceof ApiException) {
+        if (error.code === 409) {
           return;
         }
-        console.log(`Create Namespaced Service ${this.namepace}:${serviceName} failed with ErrorCode:${statusCode} `);
-        console.log(`Body:`, e.body);
+        console.log(`Create Namespaced Service ${this.namespace}:${serviceName} failed with ErrorCode:${error.code}`);
+        console.log("Body:", error.body);
+      } else {
+        console.log(`Create Namespaced Service ${this.namespace}:${serviceName} failed`, error);
       }
     }
   }
 
   public validate(parent: string): void {
     if (!this.name) {
-      throw Error(`missing env key: ${parent}.name`);
+      throw new Error(`missing env key: ${parent}.name`);
     }
-    if (!this.selectorKey) {
-      throw Error(`missing env key: ${parent}.selector`);
-    }
-    if (!this.selectorValue) {
-      throw Error(`missing env key: ${parent}.selector`);
+    if (!this.selectorKey || !this.selectorValue) {
+      throw new Error(`missing env key: ${parent}.selector`);
     }
     if (!this.prefix.startsWith("/")) {
-      throw Error(`invalid env value for ${parent}.prefix, sould start by a /`);
+      throw new Error(`invalid env value for ${parent}.prefix, should start with a /`);
     }
-    if (!(this.port > 1) || this.port > 65535) {
-      throw Error(`Invalid env ${parent}.port must be a valid port [1-65535]`);
+    if (!Number.isInteger(this.port) || this.port < 1 || this.port > 65535) {
+      throw new Error(`Invalid env ${parent}.port must be a valid port [1-65535]`);
     }
     if (this.targetPort) {
-      if (!(this.port > 1) || this.port > 65535) {
-        throw Error(`Invalid env ${parent}.targetPort must be a valid port [1-65535]`);
+      if (!Number.isInteger(this.targetPort) || this.targetPort < 1 || this.targetPort > 65535) {
+        throw new Error(`Invalid env ${parent}.targetPort must be a valid port [1-65535]`);
       }
     } else {
       this.targetPort = this.port;

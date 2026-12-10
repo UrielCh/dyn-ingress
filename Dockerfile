@@ -1,16 +1,15 @@
-FROM --platform=$BUILDPLATFORM node:18-alpine As build
+FROM --platform=$BUILDPLATFORM oven/bun:1-alpine AS build
 
 WORKDIR /usr/src/app
-COPY webpack.config.ts package.json tsconfig.json ./
-COPY src/*.ts ./src/
-RUN npm install -g rimraf
-RUN npm install --no-fund
-RUN npm audit fix --force
-RUN npm run build
+COPY package.json bun.lock tsconfig.json ./
+RUN bun install --frozen-lockfile
+COPY src/ ./src/
+RUN bun run build
 
-FROM node:18-alpine As production
+FROM oven/bun:1-alpine AS production
 ARG NODE_ENV=production
 ENV NODE_ENV=${NODE_ENV}
 WORKDIR /usr/src/app
-COPY --from=build /usr/src/app/bundle.js /usr/src/app
-CMD ["node", "bundle.js"]
+COPY --from=build /usr/src/app/dist/index.js /usr/src/app/index.js
+USER bun
+CMD ["bun", "run", "/usr/src/app/index.js"]

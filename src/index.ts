@@ -1,37 +1,50 @@
 import { KubeConfig } from "@kubernetes/client-node";
-import { homedir } from "os";
-import { join } from "path";
-import { existsSync } from "fs";
 import { Config } from "./config";
 import { WebServer } from "./WebServer";
 
 class IngressUpdater {
-  kubeconfig: KubeConfig;
-  config: Config;
+  public readonly kubeconfig: KubeConfig;
+  public readonly config: Config;
+  private webserver: WebServer | null = null;
 
   constructor() {
-    const kubeconf = join(homedir(), ".kube", "config");
-
     this.kubeconfig = new KubeConfig();
-    if (existsSync(kubeconf)) this.kubeconfig.loadFromFile(kubeconf);
-    else this.kubeconfig.loadFromCluster();
+    this.kubeconfig.loadFromDefault();
     this.config = new Config(this.kubeconfig);
   }
 
-  public async start() {
+  public async start(): Promise<void> {
     try {
       await this.config.init();
-    } catch (e) {
-      if (e instanceof Error) {
-        console.log(e.message);
-        console.log(e.stack);
+    } catch (error: unknown) {
+      if (error instanceof Error) {
+        console.error(error.message);
+        console.error(error.stack);
+      } else {
+        console.error(error);
       }
     }
-    void this.config.watchIngresses();
-    void this.config.watchPods();
-    const webserver = new WebServer(this.config);
-    webserver.start();
+
+    this.config.watchIngresses();
+    this.config.watchPods();
+
+    this.webserver = new WebServer(this.config);
+    this.webserver.start();
+  }
+
+  public stop(): void {
+    this.webserver?.stop();
   }
 }
+
 const updater = new IngressUpdater();
+
+const shutdown = (): void => {
+  updater.stop();
+  process.exit(0);
+};
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
 void updater.start();

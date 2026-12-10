@@ -1,1 +1,5 @@
 node_modules/
+dist/
+bundle.js
+.env
+.env.local

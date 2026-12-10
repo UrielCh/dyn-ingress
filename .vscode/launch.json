@@ -1,33 +1,21 @@
 {
-  // Use IntelliSense to learn about possible attributes.
-  // Hover to view descriptions of existing attributes.
-  // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
   "version": "0.2.0",
   "configurations": [
     {
-      "type": "node",
+      "type": "bun",
       "request": "launch",
       "name": "start Ingresses",
-      "args": [
-          "${workspaceFolder}/src/index.ts"
-      ],
-      "runtimeArgs": [
-          "--nolazy",
-          "-r",
-          "ts-node/register",
-          // "-r",
-          // "tsconfig-paths/register"
-      ],
-      "sourceMaps": true,
-      "cwd": "${workspaceRoot}",
-      "console": "integratedTerminal",
+      "program": "${workspaceFolder}/src/index.ts",
+      "cwd": "${workspaceFolder}",
+      "stopOnEntry": false,
+      "watchMode": false,
       "env": {
-        "LABEL.all" : "1",
+        "LABEL.all": "1",
         "LABEL.nodename": "nodename",
         "HTTP_PORT": "8080",
         "SELF_SELECTOR": "app=dyn-ingress",
         "INGRESS.default.remote-droid-ingress.host": "",
-        
+
         "INGRESS.default.remote-droid-ingress.1.name": "remote-droid",
         "INGRESS.default.remote-droid-ingress.1.selector": "app=remote-droid",
         "INGRESS.default.remote-droid-ingress.1.prefix": "/remote/NODENAME",
@@ -44,8 +32,8 @@
         "INGRESS.default.remote-droid-ingress.3.selector": "app=pilot-droid",
         "INGRESS.default.remote-droid-ingress.3.prefix": "/debug/NODENAME",
         "INGRESS.default.remote-droid-ingress.3.port": "9229",
-        "INGRESS.default.remote-droid-ingress.3.targetPort": "9229",
+        "INGRESS.default.remote-droid-ingress.3.targetPort": "9229"
       }
-  },
+    }
   ]
 }
