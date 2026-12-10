@@ -1,24 +1,12 @@
-import {
-  ApiException,
-  CoreV1Api,
-  KubeConfig,
-  NetworkingV1Api,
-  PatchStrategy,
-  Watch,
-  setHeaderOptions,
-  type V1Ingress,
-  type V1Pod,
-  type V1Service,
-} from "@kubernetes/client-node";
 import { IngressConfig } from "./IngressConfig";
 import type { IngressRouteSetConf } from "./IngressRouteSetConf";
+import { K8sApiError, type K8sClient, type V1Ingress, type V1Pod, type V1Service } from "./k8s";
 import { logWatchError } from "./utils";
 
 export class Config {
   public readonly LABEL_NODE_NAME: string;
   public readonly SELF_SELECTOR: string;
-  public readonly networkingV1Api: NetworkingV1Api;
-  public readonly coreV1Api: CoreV1Api;
+  public readonly k8s: K8sClient;
   /**
    * If set, adds the node name label to all pods in the watched namespaces.
    */
@@ -29,11 +17,13 @@ export class Config {
   #selfServiceName = "";
   #namespaces = new Set<string>();
   #prefixIndex?: Map<string, IngressRouteSetConf>;
+  #watchAbort = new AbortController();
 
   constructor(
-    private readonly kubeConfig: KubeConfig,
+    k8s: K8sClient,
     env: Record<string, string | undefined> = Bun.env,
   ) {
+    this.k8s = k8s;
     this.LABEL_NODE_NAME = env["LABEL.nodename"] || env["LABEL_NODE_NAME"] || "nodename";
     this.LABEL_ALL = Boolean(env["LABEL.all"]);
     this.SELF_SELECTOR = env["SELF_SELECTOR"] || "";
@@ -70,8 +60,6 @@ export class Config {
     }
 
     this.validate();
-    this.coreV1Api = this.kubeConfig.makeApiClient(CoreV1Api);
-    this.networkingV1Api = this.kubeConfig.makeApiClient(NetworkingV1Api);
   }
 
   private getOrCreateIngress(namespace: string, ingressName: string, reason: string): IngressConfig {
@@ -91,6 +79,10 @@ export class Config {
 
   public get namespaces(): ReadonlySet<string> {
     return this.#namespaces;
+  }
+
+  public stop(): void {
+    this.#watchAbort.abort();
   }
 
   public async init(): Promise<void> {
@@ -117,15 +109,11 @@ export class Config {
 
     for (const namespace of this.#namespaces) {
       try {
-        await this.coreV1Api.createNamespacedService({ namespace, body });
+        await this.k8s.createNamespacedService(namespace, body);
       } catch (error: unknown) {
-        if (error instanceof ApiException && error.code === 409) {
+        if (error instanceof K8sApiError && error.statusCode === 409) {
           try {
-            await this.coreV1Api.replaceNamespacedService({
-              name: this.#selfServiceName,
-              namespace,
-              body,
-            });
+            await this.k8s.replaceNamespacedService(namespace, this.#selfServiceName, body);
           } catch (replaceError: unknown) {
             await logWatchError(`PUT /api/v1/namespaces/${namespace}/services/${this.#selfServiceName}`, replaceError, 0);
           }
@@ -164,40 +152,28 @@ export class Config {
     for (const namespace of this.#namespaces) void this.watchIngress(namespace);
   }
 
-  private async watchIngress(namespace: string): Promise<never> {
-    const watch = new Watch(this.kubeConfig);
-    const url = `/apis/networking.k8s.io/v1/namespaces/${namespace}/ingresses`;
+  private async watchIngress(namespace: string): Promise<void> {
+    const url = `/apis/networking.k8s.io/v1/namespaces/${encodeURIComponent(namespace)}/ingresses`;
     let errorCnt = 0;
 
-    for (;;) {
+    while (!this.#watchAbort.signal.aborted) {
       try {
-        const watching = new Promise<void>((resolve, reject) => {
-          watch
-            .watch(
-              url,
-              {},
-              (_phase: string, ingress: V1Ingress) => {
-                const ingressName = ingress.metadata?.name;
-                if (!ingressName) return;
-                const ingressKey = `${namespace}.${ingressName}`;
-                const ingressData = this.ingresses.get(ingressKey);
-                if (!ingressData) return;
-                if (!ingressData.ingress) console.log(`Attach to ingress "${ingressKey}"`);
-                ingressData.ingress = ingress;
-              },
-              (err: unknown) => {
-                if (err) {
-                  reject(err);
-                } else {
-                  resolve();
-                }
-              },
-            )
-            .catch(reject);
-        });
-        await watching;
+        await this.k8s.watch<V1Ingress>(
+          url,
+          (_phase, ingress) => {
+            const ingressName = ingress.metadata?.name;
+            if (!ingressName) return;
+            const ingressKey = `${namespace}.${ingressName}`;
+            const ingressData = this.ingresses.get(ingressKey);
+            if (!ingressData) return;
+            if (!ingressData.ingress) console.log(`Attach to ingress "${ingressKey}"`);
+            ingressData.ingress = ingress;
+          },
+          { signal: this.#watchAbort.signal },
+        );
         errorCnt = 0;
       } catch (error: unknown) {
+        if (this.#watchAbort.signal.aborted) return;
         await logWatchError(url, error, ++errorCnt);
       }
     }
@@ -232,54 +208,35 @@ export class Config {
     if (!metadata.name || !metadata.namespace || !spec.nodeName) return null;
     if (metadata.labels[this.LABEL_NODE_NAME] === spec.nodeName) return confs;
 
-    const body = [{ op: "add", path: `/metadata/labels/${this.LABEL_NODE_NAME}`, value: spec.nodeName }];
+    const patch = [{ op: "add" as const, path: `/metadata/labels/${this.LABEL_NODE_NAME}`, value: spec.nodeName }];
     console.log(`Patching pod ${metadata.namespace}.${metadata.name} with label:${this.LABEL_NODE_NAME}=${spec.nodeName}`);
-    await this.coreV1Api.patchNamespacedPod(
-      {
-        name: metadata.name,
-        namespace: metadata.namespace,
-        body,
-      },
-      setHeaderOptions("Content-Type", PatchStrategy.JsonPatch),
-    );
+    await this.k8s.patchNamespacedPod(metadata.namespace, metadata.name, patch);
     return confs;
   }
 
-  private async watchPod(namespace: string): Promise<never> {
-    const watch = new Watch(this.kubeConfig);
-    const url = `/api/v1/namespaces/${namespace}/pods`;
+  private async watchPod(namespace: string): Promise<void> {
+    const url = `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods`;
     let errorCnt = 0;
 
-    for (;;) {
+    while (!this.#watchAbort.signal.aborted) {
       try {
-        const watching = new Promise<void>((resolve, reject) => {
-          watch
-            .watch(
-              url,
-              {},
-              (phase: string, pod: V1Pod) => {
-                if (phase === "DELETED") {
-                  this.visitPod(pod, true);
-                } else {
-                  // ensurePodLabel also invokes visitPod
-                  void this.ensurePodLabel(pod).catch((err: unknown) => {
-                    console.error(`Failed to ensure label on pod ${pod.metadata?.name ?? "unknown"}:`, err);
-                  });
-                }
-              },
-              (err: unknown) => {
-                if (err) {
-                  reject(err);
-                } else {
-                  resolve();
-                }
-              },
-            )
-            .catch(reject);
-        });
-        await watching;
+        await this.k8s.watch<V1Pod>(
+          url,
+          (phase, pod) => {
+            if (phase === "DELETED") {
+              this.visitPod(pod, true);
+            } else {
+              // ensurePodLabel also invokes visitPod
+              void this.ensurePodLabel(pod).catch((err: unknown) => {
+                console.error(`Failed to ensure label on pod ${pod.metadata?.name ?? "unknown"}:`, err);
+              });
+            }
+          },
+          { signal: this.#watchAbort.signal },
+        );
         errorCnt = 0;
       } catch (error: unknown) {
+        if (this.#watchAbort.signal.aborted) return;
         await logWatchError(url, error, ++errorCnt);
       }
     }

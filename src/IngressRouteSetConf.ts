@@ -1,5 +1,5 @@
-import { ApiException, type CoreV1Api, type V1Pod, type V1Service } from "@kubernetes/client-node";
 import type { IngressConfig } from "./IngressConfig";
+import { K8sApiError, type K8sClient, type V1Pod, type V1Service } from "./k8s";
 import { getK8sErrorStatusCode } from "./utils";
 
 type PodData = {
@@ -64,8 +64,8 @@ export class IngressRouteSetConf {
     }
   }
 
-  private get coreV1Api(): CoreV1Api {
-    return this.parent.parent.coreV1Api;
+  private get k8s(): K8sClient {
+    return this.parent.parent.k8s;
   }
 
   public visitPod(pod: V1Pod, removed?: boolean): IngressRouteSetConf | null {
@@ -92,7 +92,7 @@ export class IngressRouteSetConf {
     const nodeName = pod.spec?.nodeName ?? "";
     const name = `${this.generateName}service-${nodeName}`;
     try {
-      await this.coreV1Api.deleteNamespacedService({ name, namespace: this.namespace });
+      await this.k8s.deleteNamespacedService(this.namespace, name);
     } catch (error: unknown) {
       if (getK8sErrorStatusCode(error) !== 404) {
         console.log(`Delete Namespaced Service ${this.namespace}:${name} failed`, error);
@@ -116,13 +116,13 @@ export class IngressRouteSetConf {
       },
     };
     try {
-      await this.coreV1Api.createNamespacedService({ namespace: this.namespace, body });
+      await this.k8s.createNamespacedService(this.namespace, body);
     } catch (error: unknown) {
-      if (error instanceof ApiException) {
-        if (error.code === 409) {
+      if (error instanceof K8sApiError) {
+        if (error.statusCode === 409) {
           return;
         }
-        console.log(`Create Namespaced Service ${this.namespace}:${serviceName} failed with ErrorCode:${error.code}`);
+        console.log(`Create Namespaced Service ${this.namespace}:${serviceName} failed with ErrorCode:${error.statusCode}`);
         console.log("Body:", error.body);
       } else {
         console.log(`Create Namespaced Service ${this.namespace}:${serviceName} failed`, error);

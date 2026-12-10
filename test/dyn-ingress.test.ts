@@ -1,11 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { KubeConfig, type V1Ingress, type V1Pod } from "@kubernetes/client-node";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Config } from "../src/config";
+import {
+  K8sClient,
+  loadInClusterConfig,
+  loadKubeConfigFile,
+  type V1Ingress,
+  type V1Pod,
+} from "../src/k8s";
 import { WebServer } from "../src/WebServer";
 
 type RecordedRequest = {
   method: string;
   path: string;
+  authorization: string | null;
   contentType: string | null;
   body: unknown;
 };
@@ -28,6 +38,7 @@ function createMockK8sCluster(handler?: (req: Request, recorded: RecordedRequest
       const recorded: RecordedRequest = {
         method: req.method,
         path: url.pathname,
+        authorization: req.headers.get("authorization"),
         contentType: req.headers.get("content-type"),
         body: parsedBody,
       };
@@ -42,15 +53,12 @@ function createMockK8sCluster(handler?: (req: Request, recorded: RecordedRequest
     },
   });
 
-  const kubeConfig = new KubeConfig();
-  kubeConfig.loadFromOptions({
-    clusters: [{ name: "test", server: `http://127.0.0.1:${server.port}`, skipTLSVerify: true }],
-    users: [{ name: "test", token: "test-token" }],
-    contexts: [{ name: "test", cluster: "test", user: "test" }],
-    currentContext: "test",
+  const k8s = new K8sClient({
+    server: `http://127.0.0.1:${server.port}`,
+    token: "test-token",
   });
 
-  return { server, kubeConfig, requests };
+  return { server, k8s, requests };
 }
 
 const sampleEnv: Record<string, string> = {
@@ -74,12 +82,100 @@ afterEach(() => {
   }
 });
 
-describe("Config", () => {
-  test("parses ingress rules, host, and prefix index from env", () => {
-    const { server, kubeConfig } = createMockK8sCluster();
+describe("K8sClient", () => {
+  test("parses kubeconfig YAML with base64 certs and token", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dyn-ingress-test-"));
+    cleanupTasks.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const configPath = join(dir, "config");
+    writeFileSync(
+      configPath,
+      [
+        "apiVersion: v1",
+        "kind: Config",
+        "current-context: prod",
+        "clusters:",
+        "  - name: prod-cluster",
+        "    cluster:",
+        "      server: https://k8s.example.com:6443/",
+        `      certificate-authority-data: ${Buffer.from("FAKE-CA").toString("base64")}`,
+        "contexts:",
+        "  - name: prod",
+        "    context:",
+        "      cluster: prod-cluster",
+        "      user: prod-user",
+        "users:",
+        "  - name: prod-user",
+        "    user:",
+        "      token: secret-bearer-token",
+        `      client-certificate-data: ${Buffer.from("FAKE-CERT").toString("base64")}`,
+        `      client-key-data: ${Buffer.from("FAKE-KEY").toString("base64")}`,
+      ].join("\n"),
+    );
+
+    const opts = loadKubeConfigFile(configPath);
+    expect(opts.server).toBe("https://k8s.example.com:6443/");
+    expect(opts.ca).toBe("FAKE-CA");
+    expect(opts.cert).toBe("FAKE-CERT");
+    expect(opts.key).toBe("FAKE-KEY");
+    expect(opts.token).toBe("secret-bearer-token");
+  });
+
+  test("builds in-cluster server URL for IPv4 and IPv6 hosts", () => {
+    const ipv4 = loadInClusterConfig({
+      KUBERNETES_SERVICE_HOST: "10.43.0.1",
+      KUBERNETES_SERVICE_PORT: "443",
+    });
+    expect(ipv4.server).toBe("https://10.43.0.1:443");
+
+    const ipv6 = loadInClusterConfig({
+      KUBERNETES_SERVICE_HOST: "fd00::1",
+      KUBERNETES_SERVICE_PORT: "443",
+    });
+    expect(ipv6.server).toBe("https://[fd00::1]:443");
+  });
+
+  test("streams split NDJSON chunks via watch()", async () => {
+    const { server, k8s } = createMockK8sCluster((req) => {
+      const url = new URL(req.url);
+      if (url.searchParams.get("watch") === "true") {
+        const line1 = JSON.stringify({ type: "ADDED", object: { metadata: { name: "pod-1" } } });
+        const line2 = JSON.stringify({ type: "DELETED", object: { metadata: { name: "pod-2" } } });
+        const combined = `${line1}\n${line2}\n`;
+        const splitAt = Math.floor(combined.length / 2);
+        const encoder = new TextEncoder();
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(combined.slice(0, splitAt)));
+            controller.enqueue(encoder.encode(combined.slice(splitAt)));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "Content-Type": "application/json" } });
+      }
+      return undefined;
+    });
     cleanupTasks.push(() => void server.stop());
 
-    const config = new Config(kubeConfig, sampleEnv);
+    const events: Array<{ phase: string; name?: string }> = [];
+    await k8s.watch<V1Pod>("/api/v1/namespaces/default/pods", (phase, pod) => {
+      events.push({ phase, name: pod.metadata?.name });
+    });
+
+    expect(events).toEqual([
+      { phase: "ADDED", name: "pod-1" },
+      { phase: "DELETED", name: "pod-2" },
+    ]);
+  });
+});
+
+describe("Config", () => {
+  test("parses ingress rules, host, and prefix index from env", () => {
+    const { server, k8s } = createMockK8sCluster();
+    cleanupTasks.push(() => void server.stop());
+
+    const config = new Config(k8s, sampleEnv);
     expect(config.LABEL_ALL).toBe(true);
     expect(config.LABEL_NODE_NAME).toBe("nodename");
     expect(config.HTTP_PORT).toBe(0);
@@ -102,12 +198,12 @@ describe("Config", () => {
   });
 
   test("validates port and targetPort ranges", () => {
-    const { server, kubeConfig } = createMockK8sCluster();
+    const { server, k8s } = createMockK8sCluster();
     cleanupTasks.push(() => void server.stop());
 
     expect(
       () =>
-        new Config(kubeConfig, {
+        new Config(k8s, {
           ...sampleEnv,
           "INGRESS.default.my-ingress.1.targetPort": "99999",
         }),
@@ -115,7 +211,7 @@ describe("Config", () => {
 
     expect(
       () =>
-        new Config(kubeConfig, {
+        new Config(k8s, {
           ...sampleEnv,
           "INGRESS.default.my-ingress.1.prefix": "no-leading-slash/NODENAME",
         }),
@@ -124,7 +220,7 @@ describe("Config", () => {
 
   test("creates or replaces self service on 409 conflict", async () => {
     let postAttempts = 0;
-    const { server, kubeConfig, requests } = createMockK8sCluster((_req, rec) => {
+    const { server, k8s, requests } = createMockK8sCluster((_req, rec) => {
       if (rec.method === "POST" && rec.path === "/api/v1/namespaces/default/services") {
         postAttempts++;
         return Response.json({ kind: "Status", code: 409, message: "already exists" }, { status: 409 });
@@ -133,7 +229,7 @@ describe("Config", () => {
     });
     cleanupTasks.push(() => void server.stop());
 
-    const config = new Config(kubeConfig, sampleEnv);
+    const config = new Config(k8s, sampleEnv);
     await config.init();
 
     expect(postAttempts).toBe(1);
@@ -142,13 +238,14 @@ describe("Config", () => {
       (r) => r.method === "PUT" && r.path === "/api/v1/namespaces/default/services/dynx-dyn-ingress-service",
     );
     expect(putReq).toBeDefined();
+    expect(putReq?.authorization).toBe("Bearer test-token");
   });
 
   test("labels pods with JSON Patch, creates pod service, and updates ingress", async () => {
-    const { server, kubeConfig, requests } = createMockK8sCluster();
+    const { server, k8s, requests } = createMockK8sCluster();
     cleanupTasks.push(() => void server.stop());
 
-    const config = new Config(kubeConfig, sampleEnv);
+    const config = new Config(k8s, sampleEnv);
     await config.init();
 
     const ingressConf = config.ingresses.get("default.my-ingress");
@@ -226,10 +323,10 @@ describe("Config", () => {
 
 describe("WebServer", () => {
   test("serves JSON and HTML listings and 404s via Bun.serve", async () => {
-    const { server: k8sServer, kubeConfig } = createMockK8sCluster();
+    const { server: k8sServer, k8s } = createMockK8sCluster();
     cleanupTasks.push(() => void k8sServer.stop());
 
-    const config = new Config(kubeConfig, sampleEnv);
+    const config = new Config(k8s, sampleEnv);
     const routeSet = config.getIngressConfigByPrefixBase("/remote");
     routeSet?.nodeList.set("pod-1", { nodeName: "node-a" });
     routeSet?.nodeList.set("pod-2", { nodeName: "node-b" });

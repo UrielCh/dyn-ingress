@@ -1,16 +1,15 @@
-import { KubeConfig } from "@kubernetes/client-node";
 import { Config } from "./config";
+import { K8sClient } from "./k8s";
 import { WebServer } from "./WebServer";
 
 class IngressUpdater {
-  public readonly kubeconfig: KubeConfig;
+  public readonly k8s: K8sClient;
   public readonly config: Config;
   private webserver: WebServer | null = null;
 
   constructor() {
-    this.kubeconfig = new KubeConfig();
-    this.kubeconfig.loadFromDefault();
-    this.config = new Config(this.kubeconfig);
+    this.k8s = K8sClient.fromDefault();
+    this.config = new Config(this.k8s);
   }
 
   public async start(): Promise<void> {
@@ -33,6 +32,7 @@ class IngressUpdater {
   }
 
   public stop(): void {
+    this.config.stop();
     this.webserver?.stop();
   }
 }

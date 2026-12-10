@@ -1,7 +1,7 @@
-import type { V1Ingress, V1Pod } from "@kubernetes/client-node";
 import { debounce } from "throttle-debounce";
 import type { Config } from "./config";
 import { IngressRouteSetConf } from "./IngressRouteSetConf";
+import type { V1Ingress, V1Pod } from "./k8s";
 import { logWatchError } from "./utils";
 
 export class IngressConfig {
@@ -141,19 +141,11 @@ export class IngressConfig {
     }
 
     try {
-      const { httpStatusCode } = await this.parent.networkingV1Api.replaceNamespacedIngressWithHttpInfo({
-        name: this.ingressName,
-        namespace: this.namespace,
-        body: ingress,
-      });
-      if (httpStatusCode !== 200) {
-        console.log(`Update ingress ${this.namespace}.${this.ingressName} failed code: ${httpStatusCode}`);
-      } else {
-        const msg = `Update ingress ${this.namespace}.${this.ingressName} with ${routes.length} routes:\n${routes.join("\n")}`;
-        if (msg !== this.lastUpdateIngressMessage) {
-          console.log(msg);
-          this.lastUpdateIngressMessage = msg;
-        }
+      await this.parent.k8s.replaceNamespacedIngress(this.namespace, this.ingressName, ingress);
+      const msg = `Update ingress ${this.namespace}.${this.ingressName} with ${routes.length} routes:\n${routes.join("\n")}`;
+      if (msg !== this.lastUpdateIngressMessage) {
+        console.log(msg);
+        this.lastUpdateIngressMessage = msg;
       }
     } catch (error: unknown) {
       await logWatchError(
