@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0
+- Watch Kubernetes `Services` and all `Ingresses` in configured namespaces to automatically discover and link external cluster services (e.g. Dozzle) on `/` and `404` pages.
+- Resolve container image names and versions from backing pods and display them as badges next to service, route, and node links in HTML discovery pages.
+- Handle `DELETED` watch events for `Ingresses` and `Services`, and support virtual-host and TLS links for discovered Ingresses.
+
 ## 2.0.0
 - Replace Node.js, pnpm, and Webpack with Bun (`oven/bun:1-alpine` Docker image, `Bun.serve`, `Bun.sleep`, `bun build`, `bun test`).
 - Replace `@kubernetes/client-node` with a lightweight native Bun Kubernetes client (`fetch` + `Bun.YAML`), shrinking the production bundle from ~2.6 MB (943 modules) to ~41 KB (9 modules).

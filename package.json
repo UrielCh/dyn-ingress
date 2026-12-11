@@ -1,6 +1,6 @@
 {
   "name": "kube-helper",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Dynamic Kubernetes Ingress and pod node-label manager",
   "type": "module",
   "module": "src/index.ts",
@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "docker:test": "docker run --rm -it urielch/dyn-ingress:latest /bin/sh",
-    "docker:buildx": "docker buildx build --platform linux/amd64,linux/arm64 -t urielch/dyn-ingress:2.0.0 -t urielch/dyn-ingress:latest --push .",
+    "docker:buildx": "docker buildx build --platform linux/amd64,linux/arm64 -t urielch/dyn-ingress:2.1.0 -t urielch/dyn-ingress:latest --push .",
     "docker:build": "docker build --pull --rm -f Dockerfile -t urielch/dyn-ingress:latest .",
     "docker:debug": "docker run -it --rm urielch/dyn-ingress:latest /bin/sh"
   },
