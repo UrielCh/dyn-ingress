@@ -1,17 +1,24 @@
 import type { IngressConfig } from "./IngressConfig";
 import { K8sApiError, type K8sClient, type V1Pod, type V1Service } from "./k8s";
-import { getK8sErrorStatusCode } from "./utils";
+import {
+  type ContainerImageInfo,
+  deduplicateImages,
+  extractPodImages,
+  getK8sErrorStatusCode,
+  isPodReady,
+} from "./utils";
 
-type PodData = {
+export type PodData = {
   nodeName: string;
+  images?: ContainerImageInfo[];
+};
+
+export type NodeEntry = {
+  nodeName: string;
+  images: ContainerImageInfo[];
 };
 
 type PodName = string;
-
-function isPodValid(pod: V1Pod): boolean {
-  const readyCondition = pod.status?.conditions?.find((cond) => cond.type === "Ready");
-  return readyCondition !== undefined && readyCondition.status !== "False";
-}
 
 export class IngressRouteSetConf {
   public name = "";
@@ -34,6 +41,36 @@ export class IngressRouteSetConf {
 
   public getNodeNames(): string[] {
     return [...this.nodeList.values()].map((entry) => entry.nodeName);
+  }
+
+  public getNodeEntries(): NodeEntry[] {
+    const byNode = new Map<string, ContainerImageInfo[]>();
+    for (const entry of this.nodeList.values()) {
+      const existing = byNode.get(entry.nodeName);
+      const entryImages = entry.images ?? [];
+      if (existing) {
+        existing.push(...entryImages);
+      } else {
+        byNode.set(entry.nodeName, [...entryImages]);
+      }
+    }
+    return [...byNode.entries()].map(([nodeName, images]) => ({
+      nodeName,
+      images: deduplicateImages(images),
+    }));
+  }
+
+  public getImages(): ContainerImageInfo[] {
+    const fromNodes = deduplicateImages(
+      [...this.nodeList.values()].flatMap((entry) => entry.images ?? []),
+    );
+    if (fromNodes.length) return fromNodes;
+    if (this.selectorKey && this.selectorValue) {
+      return this.parent.parent.getImagesForSelector(this.namespace, {
+        [this.selectorKey]: this.selectorValue,
+      });
+    }
+    return [];
   }
 
   public set(key: string, value = ""): void {
@@ -76,8 +113,11 @@ export class IngressRouteSetConf {
     if (removed) {
       this.nodeList.delete(metadata.name);
       void this.delPodService(pod);
-    } else if (isPodValid(pod)) {
-      this.nodeList.set(metadata.name, { nodeName: spec.nodeName || "---" });
+    } else if (isPodReady(pod)) {
+      this.nodeList.set(metadata.name, {
+        nodeName: spec.nodeName || "---",
+        images: extractPodImages(pod),
+      });
       void this.addPodService(pod);
     } else {
       // Pod not ready yet

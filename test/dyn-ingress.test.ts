@@ -9,7 +9,9 @@ import {
   loadKubeConfigFile,
   type V1Ingress,
   type V1Pod,
+  type V1Service,
 } from "../src/k8s";
+import { parseContainerImage } from "../src/utils";
 import { WebServer } from "../src/WebServer";
 
 type RecordedRequest = {
@@ -370,5 +372,239 @@ describe("WebServer", () => {
 
     const postRes = await fetch(`${baseUrl}/`, { method: "POST" });
     expect(postRes.status).toBe(404);
+  });
+
+  test("discovers external ingresses (e.g. dozzle) and renders image name and version in HTML pages", async () => {
+    const { server: k8sServer, k8s } = createMockK8sCluster();
+    cleanupTasks.push(() => void k8sServer.stop());
+
+    const env: Record<string, string> = {
+      "LABEL.all": "1",
+      "LABEL.nodename": "nodename",
+      HTTP_PORT: "0",
+      SELF_SELECTOR: "app=dyn-ingress",
+      "INGRESS.default.remote-droid-ingress.host": "",
+      "INGRESS.default.remote-droid-ingress.1.name": "remote-droid",
+      "INGRESS.default.remote-droid-ingress.1.selector": "app=remote-droid",
+      "INGRESS.default.remote-droid-ingress.1.prefix": "/remote/NODENAME",
+      "INGRESS.default.remote-droid-ingress.1.port": "3009",
+      "INGRESS.default.remote-droid-ingress.1.targetPort": "3009",
+    };
+
+    const config = new Config(k8s, env);
+    await config.init();
+
+    // Managed ingress (contains self root, advertising roots, and per-node route)
+    const managedIngress: V1Ingress = {
+      metadata: { name: "remote-droid-ingress", namespace: "default" },
+      spec: {
+        ingressClassName: "traefik",
+        rules: [
+          {
+            http: {
+              paths: [
+                { path: "/", pathType: "Exact", backend: { service: { name: "dynx-dyn-ingress-service", port: { number: 8080 } } } },
+                { path: "/remote/", pathType: "Exact", backend: { service: { name: "dynx-dyn-ingress-service", port: { number: 8080 } } } },
+                { path: "/remote", pathType: "Exact", backend: { service: { name: "dynx-dyn-ingress-service", port: { number: 8080 } } } },
+                { path: "/remote/worker-1", pathType: "Prefix", backend: { service: { name: "remote-droid-service-worker-1", port: { number: 3009 } } } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    config.visitIngress("default", managedIngress);
+
+    // External dozzle ingress, service, and pod
+    const dozzleIngress: V1Ingress = {
+      metadata: { name: "dozzle-ingress", namespace: "default" },
+      spec: {
+        ingressClassName: "traefik",
+        rules: [
+          {
+            http: {
+              paths: [
+                { path: "/dozzle", pathType: "Prefix", backend: { service: { name: "dozzle", port: { number: 8080 } } } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const dozzleService: V1Service = {
+      metadata: { name: "dozzle", namespace: "default" },
+      spec: {
+        selector: { app: "dozzle" },
+        ports: [{ port: 8080, targetPort: "http", protocol: "TCP" }],
+      },
+    };
+    const dozzlePod: V1Pod = {
+      metadata: {
+        name: "dozzle-7f9b8c-xyz12",
+        namespace: "default",
+        generateName: "dozzle-7f9b8c-",
+        labels: { app: "dozzle" },
+      },
+      spec: {
+        nodeName: "control-plane-1",
+        containers: [{ name: "dozzle", image: "amir20/dozzle:latest" }],
+      },
+      status: {
+        phase: "Running",
+        conditions: [{ type: "Ready", status: "True" }],
+      },
+    };
+
+    // External virtual-host TLS ingress with no pods yet
+    const grafanaIngress: V1Ingress = {
+      metadata: { name: "grafana-ingress", namespace: "default" },
+      spec: {
+        tls: [{ hosts: ["grafana.example.local"], secretName: "grafana-tls" }],
+        rules: [
+          {
+            host: "grafana.example.local",
+            http: {
+              paths: [
+                { path: "/grafana", pathType: "Prefix", backend: { service: { name: "grafana", port: { number: 3000 } } } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    // Dynamic remote-droid pod
+    const remoteDroidPod: V1Pod = {
+      metadata: {
+        name: "remote-droid-abc12",
+        namespace: "default",
+        generateName: "remote-droid-",
+        labels: { app: "remote-droid" },
+      },
+      spec: {
+        nodeName: "worker-1",
+        containers: [{ name: "remote-droid", image: "urielch/remote-droid:1.4.2" }],
+      },
+      status: {
+        phase: "Running",
+        conditions: [{ type: "Ready", status: "True" }],
+      },
+    };
+
+    config.visitIngress("default", dozzleIngress);
+    config.visitIngress("default", grafanaIngress);
+    config.visitService("default", dozzleService);
+    config.visitPod(dozzlePod);
+    config.visitPod(remoteDroidPod);
+
+    const discovered = config.getDiscoveredIngressServices();
+    expect(discovered).toHaveLength(2);
+    expect(discovered[0]).toMatchObject({
+      ingressName: "dozzle-ingress",
+      path: "/dozzle",
+      serviceName: "dozzle",
+      images: [{ name: "amir20/dozzle", version: "latest", raw: "amir20/dozzle:latest" }],
+    });
+    expect(discovered[1]).toMatchObject({
+      ingressName: "grafana-ingress",
+      host: "grafana.example.local",
+      path: "/grafana",
+      tls: true,
+      serviceName: "grafana",
+      images: [],
+    });
+
+    const webServer = new WebServer(config);
+    webServer.start();
+    cleanupTasks.push(() => webServer.stop());
+
+    const baseUrl = `http://127.0.0.1:${webServer.port}`;
+
+    // Root JSON includes dynamic routes and discovered services
+    const rootJsonRes = await fetch(`${baseUrl}/`);
+    expect(rootJsonRes.status).toBe(200);
+    expect(await rootJsonRes.json()).toEqual([
+      "/remote/",
+      "/dozzle",
+      "https://grafana.example.local/grafana",
+    ]);
+
+    // Root HTML displays dynamic routes and detected services with image name + version
+    const rootHtmlRes = await fetch(`${baseUrl}/`, { headers: { Accept: "text/html" } });
+    expect(rootHtmlRes.status).toBe(200);
+    const rootHtml = await rootHtmlRes.text();
+    expect(rootHtml).toContain("<h2>Dynamic Routes</h2>");
+    expect(rootHtml).toContain("<h2>Detected Services</h2>");
+    expect(rootHtml).toContain('href="/remote/"');
+    expect(rootHtml).toContain('<span class="image-name">urielch/remote-droid</span> <span class="image-version">1.4.2</span>');
+    expect(rootHtml).toContain('href="/dozzle"');
+    expect(rootHtml).toContain('<span class="image-name">amir20/dozzle</span> <span class="image-version">latest</span>');
+    expect(rootHtml).toContain('href="https://grafana.example.local/grafana"');
+    expect(rootHtml).toContain("service: grafana");
+
+    // Node list page shows image name + version for each node while JSON remains string[]
+    const remoteJsonRes = await fetch(`${baseUrl}/remote`);
+    expect(await remoteJsonRes.json()).toEqual(["worker-1"]);
+
+    const remoteHtmlRes = await fetch(`${baseUrl}/remote`, { headers: { Accept: "text/html" } });
+    expect(remoteHtmlRes.status).toBe(200);
+    const remoteHtml = await remoteHtmlRes.text();
+    expect(remoteHtml).toContain('href="./remote/worker-1"');
+    expect(remoteHtml).toContain('<span class="image-name">urielch/remote-droid</span> <span class="image-version">1.4.2</span>');
+
+    // 404 HTML page also lists discovered services with image/version
+    const notFoundHtmlRes = await fetch(`${baseUrl}/nope`, { headers: { Accept: "text/html" } });
+    expect(notFoundHtmlRes.status).toBe(404);
+    const notFoundHtml = await notFoundHtmlRes.text();
+    expect(notFoundHtml).toContain('href="/dozzle"');
+    expect(notFoundHtml).toContain("amir20/dozzle");
+    expect(notFoundHtml).toContain("latest");
+
+    // Deleting the ingress removes the discovered link
+    config.visitIngress("default", dozzleIngress, true);
+    const afterDeleteRes = await fetch(`${baseUrl}/`);
+    expect(await afterDeleteRes.json()).toEqual([
+      "/remote/",
+      "https://grafana.example.local/grafana",
+    ]);
+  });
+});
+
+describe("parseContainerImage", () => {
+  test("parses registry ports, tags, digests, and fallback versions", () => {
+    expect(parseContainerImage("amir20/dozzle:latest")).toEqual({
+      name: "amir20/dozzle",
+      version: "latest",
+      raw: "amir20/dozzle:latest",
+    });
+
+    expect(parseContainerImage("registry.example.com:5000/org/app:v2.3.1")).toEqual({
+      name: "registry.example.com:5000/org/app",
+      version: "v2.3.1",
+      raw: "registry.example.com:5000/org/app:v2.3.1",
+    });
+
+    expect(parseContainerImage("registry.example.com:5000/org/app")).toEqual({
+      name: "registry.example.com:5000/org/app",
+      raw: "registry.example.com:5000/org/app",
+    });
+
+    expect(parseContainerImage("nginx", "1.27.0")).toEqual({
+      name: "nginx",
+      version: "1.27.0",
+      raw: "nginx",
+    });
+
+    expect(parseContainerImage("ghcr.io/org/app:2.1.0@sha256:0123456789abcdef012345")).toEqual({
+      name: "ghcr.io/org/app",
+      version: "2.1.0",
+      raw: "ghcr.io/org/app:2.1.0@sha256:0123456789abcdef012345",
+    });
+
+    expect(parseContainerImage("ghcr.io/org/app@sha256:0123456789abcdef012345")).toEqual({
+      name: "ghcr.io/org/app",
+      version: "sha256:0123456789ab",
+      raw: "ghcr.io/org/app@sha256:0123456789abcdef012345",
+    });
   });
 });

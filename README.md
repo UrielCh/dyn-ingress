@@ -11,7 +11,7 @@ Docker image (multi-arch `linux/amd64` & `linux/arm64`): **`urielch/dyn-ingress:
 
 ## How It Works
 
-1. Watches `Pods` and `Ingresses` in all configured namespaces via the Kubernetes API.
+1. Watches `Pods`, `Services`, and `Ingresses` in all configured namespaces via the Kubernetes API.
 2. When a matching pod is scheduled and becomes `Ready`:
    - Patches the pod with `<LABEL.nodename>=<nodeName>` (using JSON Patch).
    - Creates a `Service` (`<name>-service-<nodeName>`) selecting both your configured workload selector and `<LABEL.nodename>=<nodeName>`.
@@ -54,12 +54,12 @@ Configure one or more route sets per Ingress using indexed keys (`1`, `2`, `3`, 
 
 `dyn-ingress` serves a lightweight HTTP endpoint on `HTTP_PORT` (default `8080`):
 
-- `GET /` — returns all configured base prefixes (e.g. `["/remote/", "/pilot/"]`).
+- `GET /` — returns all configured dynamic route base prefixes and any other detected Ingress service paths in watched namespaces (e.g. `["/remote/", "/dozzle"]`).
 - `GET <prefixBase>` (with or without trailing `/`, e.g. `/remote` or `/remote/`) — returns the list of active node names with ready pods for that route set.
 
 Content negotiation via the `Accept` header:
 - **API / curl** (default): returns `application/json`.
-- **Browser** (`Accept: text/html...`): returns an HTML page with clickable links to each route or node.
+- **Browser** (`Accept: text/html...`): returns an HTML page with clickable links to each dynamic route, detected Ingress service, or node — along with container image name and version badges resolved from backing pods.
 
 When `SELF_SELECTOR` is configured, `dyn-ingress` automatically adds `Exact` routes for `<prefixBase>` and `<prefixBase>` without trailing slash on the managed Ingress, pointing to `dynx-<value>-service`.
 

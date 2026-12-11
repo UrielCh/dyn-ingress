@@ -19,16 +19,30 @@ export type V1PodCondition = {
   status: string;
 };
 
+export type V1Container = {
+  name?: string;
+  image?: string;
+};
+
+export type V1ContainerStatus = {
+  name?: string;
+  image?: string;
+  imageID?: string;
+  ready?: boolean;
+};
+
 export type V1Pod = {
   apiVersion?: string;
   kind?: string;
   metadata?: V1ObjectMeta;
   spec?: {
     nodeName?: string;
-    containers?: unknown[];
+    containers?: V1Container[];
   };
   status?: {
+    phase?: string;
     conditions?: V1PodCondition[];
+    containerStatuses?: V1ContainerStatus[];
   };
 };
 
@@ -71,12 +85,18 @@ export type V1IngressRule = {
   };
 };
 
+export type V1IngressTLS = {
+  hosts?: string[];
+  secretName?: string;
+};
+
 export type V1Ingress = {
   apiVersion?: string;
   kind?: string;
   metadata?: V1ObjectMeta;
   spec?: {
     ingressClassName?: string;
+    tls?: V1IngressTLS[];
     rules?: V1IngressRule[];
   };
   status?: unknown;

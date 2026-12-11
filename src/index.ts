@@ -25,6 +25,7 @@ class IngressUpdater {
     }
 
     this.config.watchIngresses();
+    this.config.watchServices();
     this.config.watchPods();
 
     this.webserver = new WebServer(this.config);

@@ -1,7 +1,25 @@
 import { IngressConfig } from "./IngressConfig";
 import type { IngressRouteSetConf } from "./IngressRouteSetConf";
 import { K8sApiError, type K8sClient, type V1Ingress, type V1Pod, type V1Service } from "./k8s";
-import { logWatchError } from "./utils";
+import {
+  type ContainerImageInfo,
+  deduplicateImages,
+  extractPodImages,
+  isPodReady,
+  logWatchError,
+} from "./utils";
+
+export type DiscoveredIngressService = {
+  namespace: string;
+  ingressName: string;
+  host: string;
+  path: string;
+  pathType: string;
+  tls: boolean;
+  serviceName: string;
+  servicePort?: number | string;
+  images: ContainerImageInfo[];
+};
 
 export class Config {
   public readonly LABEL_NODE_NAME: string;
@@ -18,6 +36,9 @@ export class Config {
   #namespaces = new Set<string>();
   #prefixIndex?: Map<string, IngressRouteSetConf>;
   #watchAbort = new AbortController();
+  #allIngresses = new Map<string, V1Ingress>();
+  #services = new Map<string, V1Service>();
+  #pods = new Map<string, V1Pod>();
 
   constructor(
     k8s: K8sClient,
@@ -143,8 +164,31 @@ export class Config {
 
   // Ingress watch section
 
+  public visitIngress(namespace: string, ingress: V1Ingress, removed?: boolean): void {
+    const ingressName = ingress.metadata?.name;
+    if (!ingressName) return;
+
+    const resourceKey = `${namespace}/${ingressName}`;
+    if (removed) {
+      this.#allIngresses.delete(resourceKey);
+    } else {
+      this.#allIngresses.set(resourceKey, ingress);
+    }
+
+    const ingressKey = `${namespace}.${ingressName}`;
+    const ingressData = this.ingresses.get(ingressKey);
+    if (!ingressData) return;
+    if (removed) {
+      ingressData.ingress = null;
+      ingressData.prevNode = "";
+    } else {
+      if (!ingressData.ingress) console.log(`Attach to ingress "${ingressKey}"`);
+      ingressData.ingress = ingress;
+    }
+  }
+
   public watchIngresses(): void {
-    if (!this.ingresses.size) {
+    if (!this.#namespaces.size) {
       console.log("ingresses feature not configured");
       return;
     }
@@ -160,14 +204,49 @@ export class Config {
       try {
         await this.k8s.watch<V1Ingress>(
           url,
-          (_phase, ingress) => {
-            const ingressName = ingress.metadata?.name;
-            if (!ingressName) return;
-            const ingressKey = `${namespace}.${ingressName}`;
-            const ingressData = this.ingresses.get(ingressKey);
-            if (!ingressData) return;
-            if (!ingressData.ingress) console.log(`Attach to ingress "${ingressKey}"`);
-            ingressData.ingress = ingress;
+          (phase, ingress) => {
+            this.visitIngress(namespace, ingress, phase === "DELETED");
+          },
+          { signal: this.#watchAbort.signal },
+        );
+        errorCnt = 0;
+      } catch (error: unknown) {
+        if (this.#watchAbort.signal.aborted) return;
+        await logWatchError(url, error, ++errorCnt);
+      }
+    }
+  }
+
+  // Service watch section
+
+  public visitService(namespace: string, service: V1Service, removed?: boolean): void {
+    const serviceName = service.metadata?.name;
+    if (!serviceName) return;
+
+    const resourceKey = `${namespace}/${serviceName}`;
+    if (removed) {
+      this.#services.delete(resourceKey);
+    } else {
+      this.#services.set(resourceKey, service);
+    }
+  }
+
+  public watchServices(): void {
+    if (!this.#namespaces.size) return;
+    console.log(`Start watching services in namespaces ${[...this.#namespaces].join(", ")}`);
+    for (const namespace of this.#namespaces) void this.watchService(namespace);
+  }
+
+  private async watchService(namespace: string): Promise<void> {
+    const url = `/api/v1/namespaces/${encodeURIComponent(namespace)}/services`;
+    let errorCnt = 0;
+
+    while (!this.#watchAbort.signal.aborted) {
+      try {
+        await this.k8s.watch<V1Service>(
+          url,
+          (phase, service) => {
+            this.visitService(namespace, service, phase === "DELETED");
           },
           { signal: this.#watchAbort.signal },
         );
@@ -181,13 +260,127 @@ export class Config {
 
   // Pod watch section
 
-  public visitPod(pod: V1Pod, removed?: boolean): IngressRouteSetConf[] {
+  public visitPod(pod: V1Pod, removed?: boolean, defaultNamespace?: string): IngressRouteSetConf[] {
+    const podNamespace = pod.metadata?.namespace ?? defaultNamespace;
+    const podName = pod.metadata?.name;
+    if (podNamespace && podName) {
+      const resourceKey = `${podNamespace}/${podName}`;
+      if (removed) {
+        this.#pods.delete(resourceKey);
+      } else {
+        this.#pods.set(resourceKey, pod);
+      }
+    }
+
     const routes: IngressRouteSetConf[] = [];
     for (const child of this.ingresses.values()) {
       const matched = child.visitPod(pod, removed);
       if (matched.length) routes.push(...matched);
     }
     return routes;
+  }
+
+  public getPodsBySelector(namespace: string, selector: Record<string, string>): V1Pod[] {
+    const entries = Object.entries(selector);
+    if (!entries.length) return [];
+
+    const matched: V1Pod[] = [];
+    for (const pod of this.#pods.values()) {
+      if (pod.metadata?.namespace !== namespace) continue;
+      const phase = pod.status?.phase;
+      if (phase === "Succeeded" || phase === "Failed") continue;
+      const labels = pod.metadata?.labels;
+      if (!labels) continue;
+      if (entries.every(([k, v]) => labels[k] === v)) {
+        matched.push(pod);
+      }
+    }
+    return matched;
+  }
+
+  public getImagesForSelector(namespace: string, selector: Record<string, string>): ContainerImageInfo[] {
+    const matched = this.getPodsBySelector(namespace, selector);
+    if (!matched.length) return [];
+    const ready = matched.filter(isPodReady);
+    const source = ready.length ? ready : matched;
+    return deduplicateImages(source.flatMap(extractPodImages));
+  }
+
+  public getImagesForService(namespace: string, serviceName: string): ContainerImageInfo[] {
+    const service = this.#services.get(`${namespace}/${serviceName}`);
+    const selector = service?.spec?.selector;
+    if (!selector) return [];
+    return this.getImagesForSelector(namespace, selector);
+  }
+
+  /**
+   * Discover non-managed Ingress paths (e.g. Dozzle or other cluster apps) across watched namespaces,
+   * enriched with container image names and versions resolved via Service selector -> Pods.
+   */
+  public getDiscoveredIngressServices(): DiscoveredIngressService[] {
+    const discovered = new Map<string, DiscoveredIngressService>();
+
+    for (const [resourceKey, ingress] of this.#allIngresses.entries()) {
+      const slashIdx = resourceKey.indexOf("/");
+      const namespace = ingress.metadata?.namespace ?? (slashIdx !== -1 ? resourceKey.slice(0, slashIdx) : "");
+      const ingressName = ingress.metadata?.name ?? (slashIdx !== -1 ? resourceKey.slice(slashIdx + 1) : resourceKey);
+      if (!namespace || !ingressName) continue;
+
+      const managedServicePrefixes: string[] = [];
+      for (const managed of this.ingresses.values()) {
+        if (managed.namespace !== namespace) continue;
+        for (const sub of managed.configs.values()) {
+          managedServicePrefixes.push(`${sub.generateName}service-`);
+        }
+      }
+
+      const tlsEntries = ingress.spec?.tls ?? [];
+      for (const rule of ingress.spec?.rules ?? []) {
+        const host = rule.host ?? "";
+        const tls = tlsEntries.some((entry) => !entry.hosts?.length || (host !== "" && entry.hosts.includes(host)));
+
+        for (const httpPath of rule.http?.paths ?? []) {
+          const service = httpPath.backend?.service;
+          const serviceName = service?.name;
+          if (!serviceName) continue;
+
+          // Exclude dyn-ingress self service and dynamically managed per-node services
+          if (this.#selfServiceName && serviceName === this.#selfServiceName) continue;
+          if (managedServicePrefixes.some((prefix) => serviceName.startsWith(prefix))) continue;
+
+          const path = httpPath.path || "/";
+          // Avoid self-looping root path on default virtual host
+          if (!host && path === "/") continue;
+          // Avoid duplicating configured dynamic route prefixes
+          if (!host && this.prefixIndex.has(path)) continue;
+
+          const dedupeKey = `${host}\0${path}`;
+          const images = this.getImagesForService(namespace, serviceName);
+          const existing = discovered.get(dedupeKey);
+          if (existing) {
+            existing.images = deduplicateImages([...existing.images, ...images]);
+          } else {
+            discovered.set(dedupeKey, {
+              namespace,
+              ingressName,
+              host,
+              path,
+              pathType: httpPath.pathType,
+              tls,
+              serviceName,
+              servicePort: service?.port?.number ?? service?.port?.name,
+              images,
+            });
+          }
+        }
+      }
+    }
+
+    return [...discovered.values()].sort((a, b) => {
+      const hostCmp = a.host.localeCompare(b.host);
+      if (hostCmp !== 0) return hostCmp;
+      return a.path.localeCompare(b.path);
+    });
   }
 
   public watchPods(): void {
@@ -224,8 +417,11 @@ export class Config {
           url,
           (phase, pod) => {
             if (phase === "DELETED") {
-              this.visitPod(pod, true);
+              this.visitPod(pod, true, namespace);
             } else {
+              if (pod.metadata && !pod.metadata.namespace) {
+                pod.metadata.namespace = namespace;
+              }
               // ensurePodLabel also invokes visitPod
               void this.ensurePodLabel(pod).catch((err: unknown) => {
                 console.error(`Failed to ensure label on pod ${pod.metadata?.name ?? "unknown"}:`, err);

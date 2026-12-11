@@ -1,5 +1,6 @@
 import pkg from "../package.json";
-import type { Config } from "./config";
+import type { Config, DiscoveredIngressService } from "./config";
+import type { ContainerImageInfo } from "./utils";
 
 const GENERATOR_NAME = "dyn-ingress";
 const GENERATOR_VERSION = pkg.version;
@@ -14,6 +15,11 @@ function escapeHtml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function acceptsHtml(request: Request): boolean {
+  const accept = request.headers.get("accept") ?? "";
+  return accept.includes("text/html");
 }
 
 const PAGE_STYLES = `:root {
@@ -31,6 +37,10 @@ const PAGE_STYLES = `:root {
   --accent-dark: #38bdf8;
   --hover-light: #f1f5f9;
   --hover-dark: #273549;
+  --version-bg-light: #e0f2fe;
+  --version-bg-dark: #0c4a6e;
+  --version-text-light: #0369a1;
+  --version-text-dark: #bae6fd;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
@@ -39,6 +49,8 @@ const PAGE_STYLES = `:root {
   --muted: var(--muted-light);
   --accent: var(--accent-light);
   --hover: var(--hover-light);
+  --version-bg: var(--version-bg-light);
+  --version-text: var(--version-text-light);
 
   color-scheme: light dark;
 }
@@ -52,6 +64,8 @@ const PAGE_STYLES = `:root {
     --muted: var(--muted-dark);
     --accent: var(--accent-dark);
     --hover: var(--hover-dark);
+    --version-bg: var(--version-bg-dark);
+    --version-text: var(--version-text-dark);
   }
 }
 
@@ -64,6 +78,8 @@ const PAGE_STYLES = `:root {
     --muted: light-dark(var(--muted-light), var(--muted-dark));
     --accent: light-dark(var(--accent-light), var(--accent-dark));
     --hover: light-dark(var(--hover-light), var(--hover-dark));
+    --version-bg: light-dark(var(--version-bg-light), var(--version-bg-dark));
+    --version-text: light-dark(var(--version-text-light), var(--version-text-dark));
   }
 }
 
@@ -92,7 +108,7 @@ header {
 main,
 .footer-inner {
   width: 100%;
-  max-width: 48rem;
+  max-width: 56rem;
   margin-inline: auto;
 }
 
@@ -138,6 +154,19 @@ h1 {
   font-weight: 600;
 }
 
+.route-section + .route-section {
+  margin-top: 1.75rem;
+}
+
+.route-section h2 {
+  margin: 0 0 0.65rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
 .subtitle {
   margin: 0 0 1.5rem;
   color: var(--muted);
@@ -171,6 +200,7 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 0.75rem;
   padding: 0.85rem 1rem;
   color: var(--accent);
   text-decoration: none;
@@ -178,18 +208,79 @@ code {
   font-size: 0.95rem;
 }
 
-.item-list a:hover,
-.item-list a:focus-visible {
+.item-list a:hover {
   background-color: var(--hover);
-  outline: none;
 }
 
 .item-list a:focus-visible {
-  box-shadow: inset 3px 0 0 var(--accent);
+  background-color: var(--hover);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.item-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 1rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.item-label {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.meta-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  line-height: 1.25;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--muted);
+}
+
+.image-meta {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  font-size: 0.78rem;
+  line-height: 1.25;
+  max-width: 100%;
+}
+
+.image-name {
+  padding: 0.15rem 0.55rem;
+  background-color: var(--bg);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.image-version {
+  padding: 0.15rem 0.55rem;
+  background-color: var(--version-bg);
+  color: var(--version-text);
+  font-weight: 600;
+  border-left: 1px solid var(--border);
 }
 
 .arrow {
   color: var(--muted);
+  flex-shrink: 0;
 }
 
 .empty {
@@ -236,6 +327,57 @@ type HtmlPageOptions = {
   pathname: string;
   contentHtml: string;
 };
+
+type LinkItem = {
+  href: string;
+  label: string;
+  images: ContainerImageInfo[];
+  metaTag?: string;
+};
+
+function renderImageBadges(images: ContainerImageInfo[]): string {
+  return images
+    .map((img) => {
+      const nameHtml = `<span class="image-name">${escapeHtml(img.name)}</span>`;
+      const versionHtml = img.version ? ` <span class="image-version">${escapeHtml(img.version)}</span>` : "";
+      return `<span class="image-meta">${nameHtml}${versionHtml}</span>`;
+    })
+    .join("");
+}
+
+function renderLinkList(items: LinkItem[]): string {
+  const rows = items.map((item) => {
+    const badges: string[] = [];
+    if (item.metaTag) {
+      badges.push(`<span class="meta-pill">${escapeHtml(item.metaTag)}</span>`);
+    }
+    if (item.images.length) {
+      badges.push(renderImageBadges(item.images));
+    }
+    const metaHtml = badges.length ? `<span class="item-meta">${badges.join("")}</span>` : "";
+    return `      <li><a href="${escapeHtml(item.href)}"><span class="item-main"><span class="item-label">${escapeHtml(item.label)}</span>${metaHtml}</span><span class="arrow" aria-hidden="true">&rarr;</span></a></li>`;
+  });
+  return `<ul class="item-list" role="list">\n${rows.join("\n")}\n    </ul>`;
+}
+
+function formatDiscoveredServiceLink(
+  service: DiscoveredIngressService,
+  requestHostname: string,
+): LinkItem {
+  const sameHost = !service.host || service.host === requestHostname;
+  const href = sameHost
+    ? service.path
+    : `${service.tls ? "https:" : ""}//${service.host}${service.path}`;
+  const label = sameHost ? service.path : `${service.host}${service.path}`;
+  const metaTag = service.images.length === 0 ? `service: ${service.serviceName}` : undefined;
+
+  return {
+    href,
+    label,
+    images: service.images,
+    metaTag,
+  };
+}
 
 export class WebServer {
   private server: Bun.Server<undefined> | null = null;
@@ -286,51 +428,123 @@ export class WebServer {
     ].join("\n");
   }
 
+  private getDynamicRouteItems(): LinkItem[] {
+    const seen = new Set<string>();
+    const items: LinkItem[] = [];
+
+    for (const sub of new Set(this.config.prefixIndex.values())) {
+      if (seen.has(sub.prefixBase)) continue;
+      seen.add(sub.prefixBase);
+      const nodeCount = sub.getNodeEntries().length;
+      const nodeLabel = nodeCount === 1 ? "1 node" : `${nodeCount} nodes`;
+      items.push({
+        href: sub.prefixBase,
+        label: sub.prefixBase,
+        images: sub.getImages(),
+        metaTag: nodeCount > 0 ? nodeLabel : undefined,
+      });
+    }
+
+    return items;
+  }
+
+  private getDiscoveredServiceItems(requestHostname: string): LinkItem[] {
+    return this.config
+      .getDiscoveredIngressServices()
+      .map((service) => formatDiscoveredServiceLink(service, requestHostname));
+  }
+
+  private buildRootResponse(request: Request, requestHostname: string): Response {
+    const dynamicItems = this.getDynamicRouteItems();
+    const serviceItems = this.getDiscoveredServiceItems(requestHostname);
+
+    if (!acceptsHtml(request)) {
+      const jsonList = [...new Set([...dynamicItems.map((i) => i.href), ...serviceItems.map((i) => i.href)])];
+      return new Response(JSON.stringify(jsonList), { status: 200, headers: HEADERS_JSON });
+    }
+
+    const total = dynamicItems.length + serviceItems.length;
+    const countLabel = total === 1 ? "1 entry" : `${total} entries`;
+    const subtitle = serviceItems.length
+      ? `Configured ingress routes and detected cluster services (${countLabel}).`
+      : `Configured ingress route prefixes (${countLabel}).`;
+
+    let contentHtml: string;
+    if (dynamicItems.length && serviceItems.length) {
+      contentHtml = [
+        '<section class="route-section">',
+        "      <h2>Dynamic Routes</h2>",
+        `      ${renderLinkList(dynamicItems)}`,
+        "    </section>",
+        '    <section class="route-section">',
+        "      <h2>Detected Services</h2>",
+        `      ${renderLinkList(serviceItems)}`,
+        "    </section>",
+      ].join("\n");
+    } else if (dynamicItems.length) {
+      contentHtml = renderLinkList(dynamicItems);
+    } else if (serviceItems.length) {
+      contentHtml = renderLinkList(serviceItems);
+    } else {
+      contentHtml = '<p class="empty">No routes configured right now.</p>';
+    }
+
+    const body = this.renderHtmlPage({
+      title: "Routes",
+      heading: "Available Routes",
+      subtitle,
+      pathname: "/",
+      contentHtml,
+    });
+
+    return new Response(body, { status: 200, headers: HEADERS_HTML });
+  }
+
   /**
    * Build a response containing sub-items as JSON or HTML for browser requests.
    */
-  public buildListResponse(request: Request, pathname: string, items: string[]): Response {
+  public buildListResponse(request: Request, pathname: string, items: string[], linkItems?: LinkItem[]): Response {
     const list = [...new Set(items)];
-    const accept = request.headers.get("accept") ?? "";
-    const useHTML = accept.startsWith("text/html");
-
-    if (useHTML) {
-      let prefix = "";
-      if (pathname.endsWith("/")) {
-        prefix = pathname === "/" ? "" : "./";
-      } else {
-        const lastSegment = pathname.slice(pathname.lastIndexOf("/") + 1);
-        prefix = `./${lastSegment}/`;
-      }
-
-      const isRoot = pathname === "/";
-      const heading = isRoot ? "Available Routes" : "Available Nodes";
-      const countLabel = list.length === 1 ? "1 entry" : `${list.length} entries`;
-      const subtitle = isRoot
-        ? `Configured ingress route prefixes (${countLabel}).`
-        : `Active ready nodes for <code>${escapeHtml(pathname)}</code> (${countLabel}).`;
-
-      const contentHtml = list.length
-        ? `<ul class="item-list">\n${list
-            .map(
-              (entry) =>
-                `      <li><a href="${escapeHtml(prefix + entry)}"><span>${escapeHtml(entry)}</span><span class="arrow" aria-hidden="true">&rarr;</span></a></li>`,
-            )
-            .join("\n")}\n    </ul>`
-        : `<p class="empty">No ${isRoot ? "routes configured" : "ready nodes available"} right now.</p>`;
-
-      const body = this.renderHtmlPage({
-        title: isRoot ? "Routes" : pathname,
-        heading,
-        subtitle,
-        pathname,
-        contentHtml,
-      });
-
-      return new Response(body, { status: 200, headers: HEADERS_HTML });
+    if (!acceptsHtml(request)) {
+      return new Response(JSON.stringify(list), { status: 200, headers: HEADERS_JSON });
     }
 
-    return new Response(JSON.stringify(list), { status: 200, headers: HEADERS_JSON });
+    let prefix = "";
+    if (pathname.endsWith("/")) {
+      prefix = pathname === "/" ? "" : "./";
+    } else {
+      const lastSegment = pathname.slice(pathname.lastIndexOf("/") + 1);
+      prefix = `./${lastSegment}/`;
+    }
+
+    const resolvedItems: LinkItem[] =
+      linkItems ??
+      list.map((entry) => ({
+        href: prefix + entry,
+        label: entry,
+        images: [],
+      }));
+
+    const isRoot = pathname === "/";
+    const heading = isRoot ? "Available Routes" : "Available Nodes";
+    const countLabel = resolvedItems.length === 1 ? "1 entry" : `${resolvedItems.length} entries`;
+    const subtitle = isRoot
+      ? `Configured ingress route prefixes (${countLabel}).`
+      : `Active ready nodes for <code>${escapeHtml(pathname)}</code> (${countLabel}).`;
+
+    const contentHtml = resolvedItems.length
+      ? renderLinkList(resolvedItems)
+      : `<p class="empty">No ${isRoot ? "routes configured" : "ready nodes available"} right now.</p>`;
+
+    const body = this.renderHtmlPage({
+      title: isRoot ? "Routes" : pathname,
+      heading,
+      subtitle,
+      pathname,
+      contentHtml,
+    });
+
+    return new Response(body, { status: 200, headers: HEADERS_HTML });
   }
 
   public handleRequest(request: Request): Response {
@@ -338,28 +552,40 @@ export class WebServer {
       return new Response("404 only support GET", { status: 404, headers: HEADERS_JSON });
     }
 
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const { pathname, hostname } = url;
     const sub = this.config.getIngressConfigByPrefixBase(pathname);
     if (sub) {
-      return this.buildListResponse(request, pathname, sub.getNodeNames());
+      const nodeEntries = sub.getNodeEntries();
+      const prefix = pathname.endsWith("/")
+        ? pathname === "/"
+          ? ""
+          : "./"
+        : `./${pathname.slice(pathname.lastIndexOf("/") + 1)}/`;
+      const linkItems: LinkItem[] = nodeEntries.map((entry) => ({
+        href: prefix + entry.nodeName,
+        label: entry.nodeName,
+        images: entry.images,
+      }));
+      return this.buildListResponse(
+        request,
+        pathname,
+        nodeEntries.map((entry) => entry.nodeName),
+        linkItems,
+      );
     }
 
     if (pathname === "/") {
-      const prefixes = [...this.config.prefixIndex.values()].map((item) => item.prefixBase);
-      return this.buildListResponse(request, pathname, prefixes);
+      return this.buildRootResponse(request, hostname);
     }
 
-    const expected = [...this.config.prefixIndex.keys()];
-    const accept = request.headers.get("accept") ?? "";
-    if (accept.startsWith("text/html")) {
-      const uniquePrefixes = [...new Set([...this.config.prefixIndex.values()].map((item) => item.prefixBase))];
-      const contentHtml = uniquePrefixes.length
-        ? `<ul class="item-list">\n${uniquePrefixes
-            .map(
-              (entry) =>
-                `      <li><a href="${escapeHtml(entry)}"><span>${escapeHtml(entry)}</span><span class="arrow" aria-hidden="true">&rarr;</span></a></li>`,
-            )
-            .join("\n")}\n    </ul>`
+    const dynamicItems = this.getDynamicRouteItems();
+    const serviceItems = this.getDiscoveredServiceItems(hostname);
+
+    if (acceptsHtml(request)) {
+      const allItems = [...dynamicItems, ...serviceItems];
+      const contentHtml = allItems.length
+        ? renderLinkList(allItems)
         : '<p class="empty">No routes are currently configured.</p>';
 
       const body = this.renderHtmlPage({
@@ -372,6 +598,7 @@ export class WebServer {
       return new Response(body, { status: 404, headers: HEADERS_HTML });
     }
 
+    const expected = [...new Set([...this.config.prefixIndex.keys(), ...serviceItems.map((item) => item.href)])];
     const resp = {
       msg: "unknown url",
       expected,
